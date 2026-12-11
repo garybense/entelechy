@@ -151,6 +151,9 @@ class WorkerPoller:
         # Rotation offset for per-tenant fair claiming. Advances past the last
         # schema we serviced so a busy tenant can't monopolize the poll order.
         self._next_schema_idx: int = 0
+        # Set once schemas_with_pending_work() is known to be missing, so we
+        # stop issuing a failing query (and a Postgres ERROR log) every poll.
+        self._pending_work_fn_missing: bool = False
 
     async def _get_schemas(self) -> list[str | None]:
         """Get list of schemas to poll. Returns [None] for default schema (no prefix)."""
@@ -197,12 +200,14 @@ class WorkerPoller:
             # PostgreSQL-specific optimisation installed by Helm hooks in
             # entelechy-cloud. Skip on non-PG backends to avoid constant
             # ORA-00904 / syntax errors on every poll cycle.
-            if self._backend.backend_type == "postgresql":
+            if self._backend.backend_type == "postgresql" and not self._pending_work_fn_missing:
                 try:
                     rows = await conn.fetch("SELECT * FROM schemas_with_pending_work()")
                     return {r[0] for r in rows}
-                except Exception:
-                    pass
+                except Exception as e:
+                    if "schemas_with_pending_work" in str(e) and "does not exist" in str(e):
+                        self._pending_work_fn_missing = True
+                        logger.info("schemas_with_pending_work() not installed; using per-schema scan")
 
             # Fallback: per-schema EXISTS checks from Python
             active: set[str | None] = set()
